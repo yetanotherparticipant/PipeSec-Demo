@@ -1,0 +1,127 @@
+name: pipesec-demo
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - "**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pipesec-demo-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security-analysis:
+    name: PipeSec
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: true
+
+      - name: Install PipeSec Components
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip >/dev/null
+          pip install "git+https://github.com/yetanotherparticipant/PipeSec.git#subdirectory=static" >/dev/null 2>&1
+          pipesec --help >/dev/null
+
+          GOPROXY=direct go install github.com/yetanotherparticipant/PipeSec/dynamic/cmd/pipesec-dynamic@latest >/dev/null 2>&1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          pipesec-dynamic -h >/dev/null
+
+      - name: "SAST"
+        run: |
+          set -euo pipefail
+          mkdir -p sast_results
+
+          echo "=== SAST: Safe workflow ==="
+          pipesec samples/safe-all.yml --format json | tee sast_results/safe.json
+
+          echo ""
+          echo "=== SAST: Vulnerable workflow ==="
+          pipesec samples/vulnerable-all.yml --format json 2>&1 | tee sast_results/vulnerable.json || true
+
+          echo ""
+          echo "=== SAST: Auto-remediation ==="
+          pipesec samples/vulnerable-all.yml --format json --fix 2>&1 | tee sast_results/with_fixes.json || true
+
+          echo ""
+          echo "=== SAST: Adaptive threshold ==="
+          pipesec samples/vulnerable-all.yml --fail-on HIGH --format json >/dev/null 2>&1 || true
+
+      - name: "DAST"
+        run: |
+          set -euo pipefail
+          mkdir -p dast_results
+
+          echo "=== DAST: Log scanning (streaming) ==="
+          pipesec-dynamic -mode scan -format json --log samples/build.log -source "build.log" \
+            2>&1 | tee dast_results/log_scan.json || true
+
+          echo ""
+          echo "=== DAST: Runtime secret leak detection ==="
+          pipesec-dynamic -mode run -format json -source "runtime:secret_leak" \
+            -- bash -c 'echo "AKIAIOSFODNN7EXAMPLE"; sleep 0.1' \
+            2>&1 | tee dast_results/secret_leak.json || true
+
+          echo ""
+          echo "=== DAST: Network egress monitoring ==="
+          pipesec-dynamic -mode run -format json -source "network:egress_demo" \
+            --fail-on-egress --timeout 2s \
+            -- bash -c 'timeout 1 curl -fsS http://1.1.1.1/ 2>/dev/null || true' \
+            2>&1 | tee dast_results/egress.json || true
+
+      - name: "Adaptive Monitoring"
+        run: |
+          set -euo pipefail
+          mkdir -p dast_results
+
+          echo "=== DAST: Adaptive IP classification (allow-list) ==="
+          pipesec-dynamic -mode run -format json -source "network:adaptive" \
+            --allow-list "93.184.215.14,1.1.1.1" --timeout 2s \
+            -- bash -c 'timeout 1 curl -fsS http://1.1.1.1/ 2>/dev/null || true' \
+            2>&1 | tee dast_results/adaptive_allow.json || true
+
+          echo ""
+          echo "=== DAST: Process monitoring (env, capabilities, binaries) ==="
+          pipesec-dynamic -mode run -format json -source "process:monitoring" \
+            --timeout 1s \
+            -- bash -c 'export SECRET_API_KEY="sk-test-1234567890"; echo $SECRET_API_KEY >/dev/null; sleep 0.5' \
+            2>&1 | tee dast_results/process_env.json || true
+
+      - name: Upload SAST Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sast-analysis-reports
+          path: sast_results/*.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload DAST Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dast-analysis-reports
+          path: dast_results/*.json
+          if-no-files-found: warn
+          retention-days: 30
